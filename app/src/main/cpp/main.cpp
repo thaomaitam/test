@@ -1,21 +1,61 @@
+// System headers
 #include <android/log.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+// C++ STL headers
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <atomic>
+#include <optional>
+#include <algorithm>
+#include <chrono>
+#include <thread>
+#include <random>
+#include <fstream>
+#include <sstream>
+#include <array>
+#include <string_view>
+
+// Project headers
 #include "zygisk.hpp"
 #include "dobby.h"
 #include "json.hpp"
 
-#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, "PIF", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "PIF", __VA_ARGS__)
+// Logging macros
+#define LOG_TAG "SpoofXManager"
+#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define DEX_PATH "/data/adb/modules/playintegrityfix/classes.dex"
+// Configuration paths (used by companion only)
+#define PRIMARY_CONFIG "/data/adb/modules/spoofxmanager/config.json"
+#define SECONDARY_CONFIG "/data/adb/spoofxmanager.json"
 
-#define TS_PATH "/data/adb/modules/tricky_store"
+// Constants
+#define PROP_VALUE_MAX 92
+#define MAX_CONFIG_SIZE (1024 * 1024) // 1MB max config size
 
-#define DEFAULT_JSON "/data/adb/modules/playintegrityfix/pif.json"
-#define CUSTOM_JSON_FORK "/data/adb/modules/playintegrityfix/custom.pif.json"
-#define CUSTOM_JSON "/data/adb/pif.json"
+// Type definitions
+typedef struct prop_info prop_info;
+typedef void (*T_Callback)(void *, const char *, const char *, uint32_t);
 
+namespace SpoofXManager {
+
+// Module-wide debug flag, controlled by JSON config
+static bool debugEnabled = false;
+
+/**
+ * Robust I/O helpers with TEMP_FAILURE_RETRY
+ */
 static ssize_t xread(int fd, void *buffer, size_t count_to_read) {
     ssize_t total_read = 0;
     char *current_buf = static_cast<char *>(buffer);
@@ -23,20 +63,12 @@ static ssize_t xread(int fd, void *buffer, size_t count_to_read) {
 
     while (remaining_bytes > 0) {
         ssize_t ret = TEMP_FAILURE_RETRY(read(fd, current_buf, remaining_bytes));
-
-        if (ret < 0) {
-            return -1;
-        }
-
-        if (ret == 0) {
-            break;
-        }
-
+        if (ret < 0) return -1;
+        if (ret == 0) break;
         current_buf += ret;
         total_read += ret;
         remaining_bytes -= ret;
     }
-
     return total_read;
 }
 
@@ -47,461 +79,495 @@ static ssize_t xwrite(int fd, const void *buffer, size_t count_to_write) {
 
     while (remaining_bytes > 0) {
         ssize_t ret = TEMP_FAILURE_RETRY(write(fd, current_buf, remaining_bytes));
-
-        if (ret < 0) {
-            return -1;
-        }
-
-        if (ret == 0) {
-            break;
-        }
-
+        if (ret < 0) return -1;
+        if (ret == 0) break;
         current_buf += ret;
         total_written += ret;
         remaining_bytes -= ret;
     }
-
     return total_written;
 }
 
-static bool DEBUG = false;
-static std::string DEVICE_INITIAL_SDK_INT = "21", SECURITY_PATCH, BUILD_ID;
+/**
+ * Enhanced Property Spoofer with simplified, integrated hooking
+ */
+class PropertySpoofer {
+public:
+    using PropertyMap = std::unordered_map<std::string, std::string>;
 
-typedef void (*T_Callback)(void *, const char *, const char *, uint32_t);
+private:
+    PropertyMap overrides;
+    mutable std::shared_mutex mapMutex;
+    std::atomic<bool> antiDetectionEnabled{true};
 
-static T_Callback o_callback = nullptr;
+    // Callback wrapper for thread-safe handling
+    struct CallbackWrapper {
+        T_Callback originalCallback;
+        void *originalCookie;
+        PropertySpoofer *spoofer;
+    };
 
-static void modify_callback(void *cookie, const char *name, const char *value, uint32_t serial) {
+    // Original function pointers
+    static T_Callback originalSystemPropertyReadCallback;
+    static int (*originalSystemPropertyGet)(const char*, char*);
 
-    if (!cookie || !name || !value || !o_callback) return;
+    // Anti-detection random delay generators
+    mutable std::mt19937 rng{std::random_device{}()};
+    mutable std::uniform_int_distribution<> baseDelay{0, 50};
+    mutable std::exponential_distribution<> spikeDelay{10.0};
 
-    const char *oldValue = value;
+    PropertySpoofer() = default;
 
-    std::string_view prop(name);
-
-    if (prop == "init.svc.adbd") {
-        value = "stopped";
-    } else if (prop == "sys.usb.state") {
-        value = "mtp";
-    } else if (prop.ends_with("api_level")) {
-        if (!DEVICE_INITIAL_SDK_INT.empty()) {
-            value = DEVICE_INITIAL_SDK_INT.c_str();
-        }
-    } else if (prop.ends_with(".security_patch")) {
-        if (!SECURITY_PATCH.empty()) {
-            value = SECURITY_PATCH.c_str();
-        }
-    } else if (prop.ends_with(".build.id")) {
-        if (!BUILD_ID.empty()) {
-            value = BUILD_ID.c_str();
-        }
+public:
+    static PropertySpoofer& getInstance() {
+        static PropertySpoofer instance;
+        return instance;
     }
 
-    if (strcmp(oldValue, value) == 0) {
-        if (DEBUG) LOGD("[%s]: %s (unchanged)", name, oldValue);
-    } else {
-        LOGD("[%s]: %s -> %s", name, oldValue, value);
+    void addOverrides(const PropertyMap& newOverrides) {
+        std::unique_lock lock(mapMutex);
+        overrides.insert(newOverrides.begin(), newOverrides.end());
+        LOGD("Added %zu property overrides", newOverrides.size());
     }
 
-    return o_callback(cookie, name, value, serial);
-}
+    std::optional<std::string> getOverride(const std::string_view& name) const {
+        std::shared_lock lock(mapMutex);
+        auto it = overrides.find(std::string(name));
+        if (it != overrides.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+    
+    void applyAntiDetection() const {
+        if (!antiDetectionEnabled) return;
+        
+        int totalDelay = baseDelay(rng) + static_cast<int>(spikeDelay(rng));
+        totalDelay = std::min(totalDelay, 200); // Cap at 200μs
+        std::this_thread::sleep_for(std::chrono::microseconds(totalDelay));
+    }
 
-static void (*o_system_property_read_callback)(prop_info *, T_Callback, void *) = nullptr;
+    void setAntiDetection(bool enabled) {
+        antiDetectionEnabled = enabled;
+    }
 
-static void my_system_property_read_callback(prop_info *pi, T_Callback callback, void *cookie) {
-    if (pi && callback && cookie) o_callback = callback;
-    return o_system_property_read_callback(pi, modify_callback, cookie);
-}
+    static void modifyCallback(void *cookie, const char *name, const char *value, uint32_t serial) {
+        if (!cookie || !name || !value || !originalSystemPropertyReadCallback) return;
+        
+        const char* oldValue = value;
+        auto& spoofer = getInstance();
+        auto overrideValue = spoofer.getOverride(name);
 
-static bool doHook() {
-    void *ptr = DobbySymbolResolver(nullptr, "__system_property_read_callback");
+        if (overrideValue.has_value()) {
+            value = overrideValue->c_str();
+            spoofer.applyAntiDetection();
+            if (debugEnabled) LOGD("[%s]: %s -> %s", name, oldValue, value);
+        }
 
-    if (ptr && DobbyHook(ptr, (void *) my_system_property_read_callback,
-                         (void **) &o_system_property_read_callback) == 0) {
-        LOGD("hook __system_property_read_callback successful at %p", ptr);
+        originalSystemPropertyReadCallback(cookie, name, value, serial);
+    }
+
+    static void mySystemPropertyReadCallback(prop_info *pi, T_Callback callback, void *cookie) {
+        originalSystemPropertyReadCallback = callback;
+        return originalSystemPropertyReadCallback(pi, modifyCallback, cookie);
+    }
+
+    static int mySystemPropertyGet(const char* name, char* value) {
+        if (name && value) {
+            auto& spoofer = getInstance();
+            auto overrideValue = spoofer.getOverride(name);
+            if (overrideValue.has_value()) {
+                strncpy(value, overrideValue->c_str(), PROP_VALUE_MAX - 1);
+                value[PROP_VALUE_MAX - 1] = '\0';
+                spoofer.applyAntiDetection();
+                if (debugEnabled) LOGD("Spoofed __system_property_get: %s = %s", name, value);
+                return static_cast<int>(strlen(value));
+            }
+        }
+        return originalSystemPropertyGet ? originalSystemPropertyGet(name, value) : -1;
+    }
+
+    bool installHooks() {
+        void* callbackAddr = DobbySymbolResolver(nullptr, "__system_property_read_callback");
+        if (callbackAddr) {
+            DobbyHook(callbackAddr, (void *)mySystemPropertyReadCallback, (void **)&originalSystemPropertyReadCallback);
+            LOGD("Hooked __system_property_read_callback at %p", callbackAddr);
+        } else {
+            LOGE("Failed to hook __system_property_read_callback");
+            return false;
+        }
+
+        void* getAddr = DobbySymbolResolver(nullptr, "__system_property_get");
+        if (getAddr) {
+            DobbyHook(getAddr, (void*)mySystemPropertyGet, (void**)&originalSystemPropertyGet);
+            LOGD("Hooked __system_property_get at %p", getAddr);
+        } else {
+            LOGE("Failed to hook __system_property_get");
+            return false;
+        }
+        
         return true;
     }
+};
 
-    LOGE("hook __system_property_read_callback failed!");
-    return false;
+// Static definitions
+T_Callback PropertySpoofer::originalSystemPropertyReadCallback = nullptr;
+int (*PropertySpoofer::originalSystemPropertyGet)(const char*, char*) = nullptr;
+
+/**
+ * Device Configuration matching JSON structure
+ */
+struct DeviceConfig {
+    std::string brand, device, manufacturer, model, fingerprint, product;
+    std::string securityPatch, sdk, release, incremental, id, display, bootloader, hardware, board;
+    
+    bool spoofProps = true;
+    bool spoofBuild = true;
+    bool antiDetection = true;
+
+    PropertySpoofer::PropertyMap toPropertyMap() const {
+        PropertySpoofer::PropertyMap map;
+        
+        auto add = [&](const std::string& key, const std::string& value) {
+            if (!value.empty()) map[key] = value;
+        };
+        
+        add("ro.product.brand", brand);
+        add("ro.product.device", device);
+        add("ro.product.manufacturer", manufacturer);
+        add("ro.product.model", model);
+        add("ro.product.name", product);
+        add("ro.build.fingerprint", fingerprint);
+        add("ro.vendor.build.fingerprint", fingerprint); // Common variant
+        add("ro.build.version.security_patch", securityPatch);
+        add("ro.build.version.sdk", sdk);
+        add("ro.product.first_api_level", sdk);
+        add("ro.build.version.release", release);
+        add("ro.build.version.release_or_codename", release);
+        add("ro.build.version.incremental", incremental);
+        add("ro.build.id", id);
+        add("ro.build.display.id", display);
+        add("ro.bootloader", bootloader);
+        add("ro.hardware", hardware);
+        add("ro.product.board", board);
+        
+        return map;
+    }
+};
+
+/**
+ * Build Field Manager for JNI updates
+ */
+class BuildFieldManager {
+private:
+    JNIEnv* env;
+    jclass buildClassGlobal = nullptr;
+    jclass versionClassGlobal = nullptr;
+    
+public:
+    explicit BuildFieldManager(JNIEnv* jniEnv) : env(jniEnv) {
+        if (!env) return;
+
+        jclass buildLocal = env->FindClass("android/os/Build");
+        if (buildLocal) {
+            buildClassGlobal = static_cast<jclass>(env->NewGlobalRef(buildLocal));
+            env->DeleteLocalRef(buildLocal);
+        } else {
+            LOGE("Failed to find android/os/Build class");
+            env->ExceptionClear();
+        }
+
+        jclass versionLocal = env->FindClass("android/os/Build$VERSION");
+        if (versionLocal) {
+            versionClassGlobal = static_cast<jclass>(env->NewGlobalRef(versionLocal));
+            env->DeleteLocalRef(versionLocal);
+        } else {
+            LOGE("Failed to find android/os/Build$VERSION class");
+            env->ExceptionClear();
+        }
+    }
+    
+    ~BuildFieldManager() {
+        if (env) {
+            if (buildClassGlobal) env->DeleteGlobalRef(buildClassGlobal);
+            if (versionClassGlobal) env->DeleteGlobalRef(versionClassGlobal);
+        }
+    }
+    
+    void updateFields(const DeviceConfig& config) {
+        if (!buildClassGlobal || !versionClassGlobal) return;
+
+        LOGD("Updating Build fields via JNI");
+        
+        auto setStringField = [this](jclass clazz, const char* name, const std::string& value) {
+            if (value.empty()) return;
+            jfieldID field = env->GetStaticFieldID(clazz, name, "Ljava/lang/String;");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return;
+            }
+            jstring jValue = env->NewStringUTF(value.c_str());
+            env->SetStaticObjectField(clazz, field, jValue);
+            env->DeleteLocalRef(jValue);
+            if (debugEnabled) LOGD("Set Build.%s = %s", name, value.c_str());
+        };
+
+        setStringField(buildClassGlobal, "BRAND", config.brand);
+        setStringField(buildClassGlobal, "DEVICE", config.device);
+        setStringField(buildClassGlobal, "MANUFACTURER", config.manufacturer);
+        setStringField(buildClassGlobal, "MODEL", config.model);
+        setStringField(buildClassGlobal, "PRODUCT", config.product);
+        setStringField(buildClassGlobal, "FINGERPRINT", config.fingerprint);
+        setStringField(buildClassGlobal, "ID", config.id);
+        
+        setStringField(versionClassGlobal, "RELEASE", config.release);
+        setStringField(versionClassGlobal, "INCREMENTAL", config.incremental);
+        setStringField(versionClassGlobal, "SECURITY_PATCH", config.securityPatch);
+    }
+};
+
+/**
+ * Safe file reading helper (for companion only)
+ */
+static std::vector<char> readFile(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return {};
+    
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    
+    if (size <= 0 || size > MAX_CONFIG_SIZE) {
+        fclose(file);
+        return {};
+    }
+    
+    std::vector<char> buffer(size);
+    if (fread(buffer.data(), 1, size, file) != static_cast<size_t>(size)) {
+        fclose(file);
+        return {};
+    }
+    
+    fclose(file);
+    return buffer;
 }
 
-class PlayIntegrityFix : public zygisk::ModuleBase {
+/**
+ * Main Module Class
+ */
+class SpoofXManagerModule : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api *_api, JNIEnv *_env) override {
         this->api = _api;
         this->env = _env;
+        LOGI("SpoofXManager loaded");
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
-
-        std::string dir, name;
-
-        auto rawDir = env->GetStringUTFChars(args->app_data_dir, nullptr);
-
-        if (rawDir) {
-            dir = rawDir;
-            env->ReleaseStringUTFChars(args->app_data_dir, rawDir);
+        const char* niceNameCStr = env->GetStringUTFChars(args->nice_name, nullptr);
+        if (!niceNameCStr) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
         }
-
-        auto rawName = env->GetStringUTFChars(args->nice_name, nullptr);
-
-        if (rawName) {
-            name = rawName;
-            env->ReleaseStringUTFChars(args->nice_name, rawName);
-        }
-
-        bool isGms = dir.ends_with("/com.google.android.gms");
-        bool isGmsUnstable = isGms && name == "com.google.android.gms.unstable";
-
-        if (!isGms) {
+        std::string niceName(niceNameCStr);
+        env->ReleaseStringUTFChars(args->nice_name, niceNameCStr);
+        
+        // IMPORTANT: Never hook system_server
+        if (niceName == "system_server") {
+            LOGD("Skipping system_server process");
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
+        if (!extractPackageName(args)) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        if (!loadConfigurationFromCompanion()) {
+            LOGD("No configuration for %s", packageName.c_str());
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+        
+        isConfigured = true;
         api->setOption(zygisk::FORCE_DENYLIST_UNMOUNT);
-
-        if (!isGmsUnstable) {
+    }
+    
+    void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
+        if (!isConfigured) {
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-
-        int fd = api->connectCompanion();
-
-        size_t dexSize = 0, jsonSize = 0;
-        std::string jsonStr;
-
-        xread(fd, &dexSize, sizeof(size_t));
-        xread(fd, &jsonSize, sizeof(size_t));
-
-        if (dexSize > 0) {
-            dexVector.resize(dexSize);
-            xread(fd, dexVector.data(), dexSize);
-        }
-
-        if (jsonSize > 0) {
-            jsonStr.resize(jsonSize);
-            jsonSize = xread(fd, jsonStr.data(), jsonSize);
-            json = nlohmann::json::parse(jsonStr, nullptr, false, true);
-        }
-
-        bool trickyStore = false;
-        xread(fd, &trickyStore, sizeof(bool));
-
-        bool testSignedRom = false;
-        xread(fd, &testSignedRom, sizeof(bool));
-
-        close(fd);
-
-        LOGD("Dex file size: %zu", dexSize);
-        LOGD("Json file size: %zu", jsonSize);
-
-        parseJSON();
-
-        if (trickyStore) {
-            LOGD("TrickyStore module detected!");
-            spoofProvider = false;
-            spoofProps = false;
-        }
-
-        if (testSignedRom) {
-            LOGD("--- ROM IS SIGNED WITH TEST KEYS ---");
-            spoofSignature = true;
-        }
-    }
-
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
-        if (dexVector.empty() || json.empty())
-            return;
-
-        UpdateBuildFields();
-
-        if (spoofProvider || spoofSignature) {
-            injectDex();
-        } else {
-            LOGD("Dex file won't be injected due spoofProvider and spoofSignature are false");
-        }
-
-        if (spoofProps) {
-            if (!doHook()) {
-                dlclose();
+        
+        if (deviceConfig.spoofProps) {
+            auto& spoofer = PropertySpoofer::getInstance();
+            spoofer.setAntiDetection(deviceConfig.antiDetection);
+            spoofer.addOverrides(deviceConfig.toPropertyMap());
+            
+            if (!spoofer.installHooks()) {
+                LOGW("Failed to install property hooks");
             }
-        } else {
-            dlclose();
         }
-
-        json.clear();
-
-        dexVector.clear();
-        dexVector.shrink_to_fit();
-    }
-
-    void preServerSpecialize(zygisk::ServerSpecializeArgs *args) override {
+        
+        if (deviceConfig.spoofBuild && env) {
+            BuildFieldManager buildMgr(env);
+            buildMgr.updateFields(deviceConfig);
+        }
+        
+        LOGI("Spoofing applied for %s", packageName.c_str());
+        
+        // Unload module library from memory after hooks are installed
         api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
-
+    
+    void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {
+        api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+    }
+    
 private:
-    zygisk::Api *api = nullptr;
-    JNIEnv *env = nullptr;
-    std::vector<char> dexVector;
-    nlohmann::json json;
-    bool spoofProps = true;
-    bool spoofProvider = true;
-    bool spoofSignature = false;
-
-    void dlclose() {
-        LOGD("dlclose zygisk lib");
-        api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+    zygisk::Api* api = nullptr;
+    JNIEnv* env = nullptr;
+    std::string packageName;
+    DeviceConfig deviceConfig;
+    nlohmann::json configJson;
+    bool isConfigured = false;
+    
+    bool extractPackageName(zygisk::AppSpecializeArgs *args) {
+        if (!env || !args || !args->app_data_dir) return false;
+        
+        const char* dir = env->GetStringUTFChars(args->app_data_dir, nullptr);
+        if (!dir) return false;
+        std::string dataDir(dir);
+        env->ReleaseStringUTFChars(args->app_data_dir, dir);
+        
+        size_t pos = dataDir.rfind('/');
+        if (pos == std::string::npos) return false;
+        
+        packageName = dataDir.substr(pos + 1);
+        pos = packageName.find(':');
+        if (pos != std::string::npos) {
+            packageName = packageName.substr(0, pos);
+        }
+        return !packageName.empty();
     }
-
-    void parseJSON() {
-        if (json.empty()) return;
-
-        if (json.contains("DEVICE_INITIAL_SDK_INT")) {
-            if (json["DEVICE_INITIAL_SDK_INT"].is_string()) {
-                DEVICE_INITIAL_SDK_INT = json["DEVICE_INITIAL_SDK_INT"].get<std::string>();
-            } else if (json["DEVICE_INITIAL_SDK_INT"].is_number_integer()) {
-                DEVICE_INITIAL_SDK_INT = std::to_string(json["DEVICE_INITIAL_SDK_INT"].get<int>());
-            } else {
-                LOGE("Couldn't parse DEVICE_INITIAL_SDK_INT value!");
+    
+    bool loadConfigurationFromCompanion() {
+        int fd = api->connectCompanion();
+        if (fd < 0) {
+            LOGE("Failed to connect to companion");
+            return false;
+        }
+        
+        size_t jsonSize = 0;
+        if (xread(fd, &jsonSize, sizeof(size_t)) != sizeof(size_t) || jsonSize == 0 || jsonSize > MAX_CONFIG_SIZE) {
+            close(fd);
+            return false;
+        }
+        
+        std::string jsonStr(jsonSize, '\0');
+        if (xread(fd, jsonStr.data(), jsonSize) != static_cast<ssize_t>(jsonSize)) {
+            close(fd);
+            return false;
+        }
+        
+        close(fd);
+        return parseJSON(jsonStr);
+    }
+    
+    bool parseJSON(const std::string& jsonStr) {
+        try {
+            configJson = nlohmann::json::parse(jsonStr, nullptr, false, true);
+            if (configJson.is_discarded()) {
+                LOGE("Invalid JSON format");
+                return false;
             }
-            json.erase("DEVICE_INITIAL_SDK_INT");
-        }
-
-        if (json.contains("spoofProvider") && json["spoofProvider"].is_boolean()) {
-            spoofProvider = json["spoofProvider"].get<bool>();
-            json.erase("spoofProvider");
-        }
-
-        if (json.contains("spoofProps") && json["spoofProps"].is_boolean()) {
-            spoofProps = json["spoofProps"].get<bool>();
-            json.erase("spoofProps");
-        }
-
-        if (json.contains("spoofSignature") && json["spoofSignature"].is_boolean()) {
-            spoofSignature = json["spoofSignature"].get<bool>();
-            json.erase("spoofSignature");
-        }
-
-        if (json.contains("DEBUG") && json["DEBUG"].is_boolean()) {
-            DEBUG = json["DEBUG"].get<bool>();
-            json.erase("DEBUG");
-        }
-
-        if (json.contains("FINGERPRINT") && json["FINGERPRINT"].is_string()) {
-            std::string fingerprint = json["FINGERPRINT"].get<std::string>();
-
-            std::vector<std::string> vector;
-            auto parts = fingerprint | std::views::split('/');
-
-            for (const auto &part: parts) {
-                auto subParts = std::string(part.begin(), part.end()) | std::views::split(':');
-                for (const auto &subPart: subParts) {
-                    vector.emplace_back(subPart.begin(), subPart.end());
-                }
+            
+            std::string groupName = findGroupForPackage();
+            if (groupName.empty()) {
+                return false;
             }
-
-            if (vector.size() == 8) {
-                json["BRAND"] = vector[0];
-                json["PRODUCT"] = vector[1];
-                json["DEVICE"] = vector[2];
-                json["RELEASE"] = vector[3];
-                json["ID"] = vector[4];
-                json["INCREMENTAL"] = vector[5];
-                json["TYPE"] = vector[6];
-                json["TAGS"] = vector[7];
-            } else {
-                LOGE("Error parsing fingerprint values!");
-            }
-        }
-
-        if (json.contains("SECURITY_PATCH") && json["SECURITY_PATCH"].is_string()) {
-            SECURITY_PATCH = json["SECURITY_PATCH"].get<std::string>();
-        }
-
-        if (json.contains("ID") && json["ID"].is_string()) {
-            BUILD_ID = json["ID"].get<std::string>();
+            
+            LOGD("Package %s found in group %s", packageName.c_str(), groupName.c_str());
+            return loadDeviceConfigForGroup(groupName);
+            
+        } catch (const std::exception& e) {
+            LOGE("JSON parse error: %s", e.what());
+            return false;
         }
     }
-
-    void injectDex() {
-        LOGD("get system classloader");
-        auto clClass = env->FindClass("java/lang/ClassLoader");
-        auto getSystemClassLoader = env->GetStaticMethodID(clClass, "getSystemClassLoader",
-                                                           "()Ljava/lang/ClassLoader;");
-        auto systemClassLoader = env->CallStaticObjectMethod(clClass, getSystemClassLoader);
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-            return;
+    
+    std::string findGroupForPackage() {
+        if (!configJson.contains("groups") || !configJson["groups"].is_object()) return "";
+        
+        for (const auto& [groupName, groupData] : configJson["groups"].items()) {
+            if (!groupData.contains("packages") || !groupData["packages"].is_array()) continue;
+            
+            for (const auto& pkg : groupData["packages"]) {
+                if (pkg.is_string() && pkg.get<std::string>() == packageName) {
+                    return groupName;
+                }
+            }
         }
-
-        LOGD("create class loader");
-        auto dexClClass = env->FindClass("dalvik/system/InMemoryDexClassLoader");
-        auto dexClInit = env->GetMethodID(dexClClass, "<init>",
-                                          "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
-        auto buffer = env->NewDirectByteBuffer(dexVector.data(),
-                                               static_cast<jlong>(dexVector.size()));
-        auto dexCl = env->NewObject(dexClClass, dexClInit, buffer, systemClassLoader);
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-            return;
-        }
-
-        LOGD("load class");
-        auto loadClass = env->GetMethodID(clClass, "loadClass",
-                                          "(Ljava/lang/String;)Ljava/lang/Class;");
-        auto entryClassName = env->NewStringUTF("es.chiteroman.playintegrityfix.EntryPoint");
-        auto entryClassObj = env->CallObjectMethod(dexCl, loadClass, entryClassName);
-        auto entryPointClass = (jclass) entryClassObj;
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-            return;
-        }
-
-        LOGD("call init");
-        auto entryInit = env->GetStaticMethodID(entryPointClass, "init", "(Ljava/lang/String;ZZ)V");
-        auto jsonStr = env->NewStringUTF(json.dump().c_str());
-        env->CallStaticVoidMethod(entryPointClass, entryInit, jsonStr, spoofProvider,
-                                  spoofSignature);
-
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-        }
-
-        env->DeleteLocalRef(entryClassName);
-        env->DeleteLocalRef(entryClassObj);
-        env->DeleteLocalRef(jsonStr);
-        env->DeleteLocalRef(dexCl);
-        env->DeleteLocalRef(buffer);
-        env->DeleteLocalRef(dexClClass);
-        env->DeleteLocalRef(clClass);
-
-        LOGD("jni memory free");
+        return "";
     }
-
-    void UpdateBuildFields() {
-        jclass buildClass = env->FindClass("android/os/Build");
-        jclass versionClass = env->FindClass("android/os/Build$VERSION");
-
-        for (auto &[key, val]: json.items()) {
-            if (!val.is_string()) continue;
-
-            const char *fieldName = key.c_str();
-
-            jfieldID fieldID = env->GetStaticFieldID(buildClass, fieldName, "Ljava/lang/String;");
-
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-
-                fieldID = env->GetStaticFieldID(versionClass, fieldName, "Ljava/lang/String;");
-
-                if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
-                    continue;
-                }
-            }
-
-            if (fieldID != nullptr) {
-                std::string str = val.get<std::string>();
-                const char *value = str.c_str();
-                jstring jValue = env->NewStringUTF(value);
-
-                env->SetStaticObjectField(buildClass, fieldID, jValue);
-                if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
-                    continue;
-                }
-
-                LOGD("Set '%s' to '%s'", fieldName, value);
-            }
-        }
+    
+    bool loadDeviceConfigForGroup(const std::string& groupName) {
+        if (!configJson["groups"][groupName].contains("deviceConfig")) return false;
+        
+        auto& config = configJson["groups"][groupName]["deviceConfig"];
+        if (!config.is_object()) return false;
+        
+        auto getString = [&](const char* key) { return config.value(key, ""); };
+        auto getBool = [&](const char* key, bool def) { return config.value(key, def); };
+        
+        // Load props, using camelCase/PascalCase keys for consistency with playintegrityfix
+        deviceConfig.brand = getString("BRAND");
+        deviceConfig.device = getString("DEVICE");
+        deviceConfig.manufacturer = getString("MANUFACTURER");
+        deviceConfig.model = getString("MODEL");
+        deviceConfig.fingerprint = getString("FINGERPRINT");
+        deviceConfig.product = getString("PRODUCT");
+        deviceConfig.securityPatch = getString("SECURITY_PATCH");
+        deviceConfig.sdk = getString("SDK");
+        deviceConfig.release = getString("RELEASE");
+        deviceConfig.incremental = getString("INCREMENTAL");
+        deviceConfig.id = getString("ID");
+        
+        // Feature flags
+        deviceConfig.spoofProps = getBool("spoofProps", true);
+        deviceConfig.spoofBuild = getBool("spoofBuild", true);
+        deviceConfig.antiDetection = getBool("antiDetection", true);
+        
+        debugEnabled = configJson.value("debug", false);
+        
+        LOGD("Device configuration loaded for group %s", groupName.c_str());
+        return true;
     }
 };
 
-static std::vector<char> readFile(const char *path) {
-    FILE *file = fopen(path, "rb");
-
-    if (!file) return {};
-
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    std::vector<char> vector(size);
-    fread(vector.data(), 1, size, file);
-
-    fclose(file);
-
-    return vector;
-}
-
-static bool checkOtaZip() {
-    std::array<char, 256> buffer{};
-    std::string result;
-    bool found = false;
-
-    std::unique_ptr<FILE, decltype(&pclose)> pipe(
-            popen("unzip -l /system/etc/security/otacerts.zip", "r"), pclose);
-    if (!pipe) return false;
-
-    while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
-        result += buffer.data();
-        if (result.find("test") != std::string::npos) {
-            found = true;
-            break;
-        }
-    }
-
-    return found;
-}
-
+/**
+ * Companion handler
+ */
 static void companion(int fd) {
-
-    std::vector<char> dex, json;
-
-    if (std::filesystem::exists(DEX_PATH)) {
-        dex = readFile(DEX_PATH);
+    if (fd < 0) return;
+    
+    std::vector<char> buffer;
+    if (access(PRIMARY_CONFIG, F_OK) == 0) {
+        buffer = readFile(PRIMARY_CONFIG);
+    } else if (access(SECONDARY_CONFIG, F_OK) == 0) {
+        buffer = readFile(SECONDARY_CONFIG);
     }
-
-    if (std::filesystem::exists(CUSTOM_JSON)) {
-        json = readFile(CUSTOM_JSON);
-    } else if (std::filesystem::exists(CUSTOM_JSON_FORK)) {
-        json = readFile(CUSTOM_JSON_FORK);
-    } else if (std::filesystem::exists(DEFAULT_JSON)) {
-        json = readFile(DEFAULT_JSON);
+    
+    size_t size = buffer.size();
+    xwrite(fd, &size, sizeof(size_t));
+    if (size > 0) {
+        xwrite(fd, buffer.data(), size);
     }
-
-    size_t dexSize = dex.size();
-    size_t jsonSize = json.size();
-
-    xwrite(fd, &dexSize, sizeof(size_t));
-    xwrite(fd, &jsonSize, sizeof(size_t));
-
-    if (dexSize > 0) {
-        xwrite(fd, dex.data(), dexSize);
-    }
-
-    if (jsonSize > 0) {
-        xwrite(fd, json.data(), jsonSize);
-    }
-
-    std::string ts(TS_PATH);
-    bool trickyStore = std::filesystem::exists(ts) &&
-                       !std::filesystem::exists(ts + "/disable") &&
-                       !std::filesystem::exists(ts + "/remove");
-    xwrite(fd, &trickyStore, sizeof(bool));
-
-    bool testSignedRom = checkOtaZip();
-    xwrite(fd, &testSignedRom, sizeof(bool));
+    close(fd);
 }
 
-REGISTER_ZYGISK_MODULE(PlayIntegrityFix)
+} // namespace SpoofXManager
 
-REGISTER_ZYGISK_COMPANION(companion)
+REGISTER_ZYGISK_MODULE(SpoofXManager::SpoofXManagerModule)
+REGISTER_ZYGISK_COMPANION(SpoofXManager::companion)
